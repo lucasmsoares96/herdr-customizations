@@ -65,9 +65,11 @@ const FORGES = {
       id: r.id, number: r.run_number, title: r.display_title || r.name, workflow: (r.path ?? "").split("/").pop() || r.name, event: r.event,
       branch: r.head_branch, state: ghState(r.status, r.conclusion), url: r.html_url,
       created_at: r.created_at, updated_at: r.updated_at, jobs: null,
+      started_at: r.run_started_at ?? null, ended_at: r.status === "completed" ? r.updated_at : null,
     })),
     jobs: (run) => `/actions/runs/${run.id}/jobs?per_page=100`,
-    jobsOf: (json) => (json?.jobs ?? []).map((j) => ({ name: j.name, state: ghState(j.status, j.conclusion), url: j.html_url })),
+    jobsOf: (json) => (json?.jobs ?? []).map((j) => ({ name: j.name, state: ghState(j.status, j.conclusion), url: j.html_url,
+      started_at: j.started_at ?? null, ended_at: j.completed_at ?? null })),
     login: (host) => `run gh auth login${host === "github.com" ? "" : ` --hostname ${host}`}`,
   },
   forgejo: {
@@ -89,7 +91,9 @@ const FORGES = {
       for (const t of json?.workflow_runs ?? []) {
         const r = runs.get(t.run_number) ?? { id: t.run_number, number: t.run_number, title: t.display_title, workflow: t.workflow_id,
           event: t.event, branch: t.head_branch, url: t.url, created_at: t.created_at, updated_at: t.updated_at, jobs: [] };
-        r.jobs.push({ name: t.name, state: FJ_STATE[t.status] ?? "waiting", url: t.url });
+        const state = FJ_STATE[t.status] ?? "waiting";
+        r.jobs.push({ name: t.name, state, url: t.url, started_at: t.run_started_at || t.created_at,
+          ended_at: state === "running" || state === "waiting" ? null : t.updated_at });
         if (t.created_at < r.created_at) r.created_at = t.created_at;
         if (t.updated_at > r.updated_at) r.updated_at = t.updated_at;
         runs.set(t.run_number, r);
@@ -102,6 +106,7 @@ const FORGES = {
     queuedOf: (json) => (json?.workflow_runs ?? []).map((x) => ({
       id: x.index_in_repo, number: x.index_in_repo, title: x.title, workflow: x.workflow_id, event: x.event || x.trigger_event,
       branch: x.prettyref, url: x.html_url, created_at: x.created, updated_at: x.updated, jobs: [], pending: true,
+      started_at: x.started ?? null, ended_at: x.stopped ?? null,
     })),
     login: () => "set FORGEJO_TOKEN or run fj auth login",
   },
@@ -120,6 +125,22 @@ function ghState(status, conclusion) {
 }
 // A run is as bad as its worst job: running first, then waiting, failure, cancelled.
 const runState = (r) => r.state ?? RUN_ORDER.find((s) => (r.jobs ?? []).some((j) => j.state === s) || (s === "waiting" && r.pending)) ?? "waiting";
+// Seconds between two ISO times (to now when `to` is missing), or null.
+const secs = (from, to) => { const a = Date.parse(from ?? ""), b = to ? Date.parse(to) : Date.now(); return Number.isFinite(a) && Number.isFinite(b) && b >= a ? (b - a) / 1000 : null; };
+const took = (s) => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h}h ${pad(m)}m` : m ? `${m}m ${pad(s % 60)}s` : `${s}s`; };
+// A run's time: from its first job's start to its last job's end (still counting while it
+// runs), or how long it has waited for a runner. { kind: "took" | "running" | "queued", s }.
+function runTime(r) {
+  const jobs = (r.jobs ?? []).filter((j) => j.started_at && j.state !== "skipped");
+  const start = jobs.length ? jobs.map((j) => j.started_at).sort()[0] : r.started_at;
+  const open = r.pending || jobs.some((j) => !j.ended_at) || (!jobs.length && !r.ended_at);
+  if (!start) return { kind: "queued", s: secs(r.created_at) };
+  const end = open ? null : jobs.length ? jobs.map((j) => j.ended_at).sort().pop() : r.ended_at;
+  return { kind: open ? "running" : "took", s: secs(start, end) };
+}
+// Rows built per render. A row costs ~0.2 ms in the script engine and Herdr interrupts
+// a render that runs too long (more so on a loaded machine), so long lists grow on demand.
+const LIST_STEP = 25;
 const RUN_LABEL = { running: "running", waiting: "queued", failure: "failed", cancelled: "cancelled", success: "success", skipped: "skipped" };
 const KEEP_RUNS = 60;
 
@@ -196,6 +217,7 @@ export default class Repository extends View {
     this.search.on("submit", (_e, cx) => this.enterList(cx));
     // Keyboard selection in the shown list: -1 is none; the list holds the keyboard while >= 0.
     this.cursor = -1;
+    this.limit = LIST_STEP; // rows built in the shown list (grows with Show more)
     this.listHandle = cx.focus_handle();
     this.detailHandle = cx.focus_handle();
     this.listScroll = ScrollHandle.new();
@@ -206,12 +228,16 @@ export default class Repository extends View {
     if (checking()) return;
     // A running timer's clock (data, not animation): once a second, only while one runs.
     cx.timer.every(1000, (cx) => { if (Object.values(this.timers).some((x) => x.started)) cx.notify(); });
+    cx.timer.every(10000, (cx) => {
+      const runs = (this.repo && this.actions[this.repo.api]) || [];
+      if (this.kind === "actions" && !this.detail && runs.some((x) => runState(x) === "running")) cx.notify();
+    });
     this.refresh(cx);
     cx.timer.every(POLL, (cx) => { if (!this.detail) this.refresh(cx, true); });
     // While a run is going, the Actions tab follows it more closely.
     cx.timer.every(15000, (cx) => {
       const r = this.repo;
-      if (r && this.kind === "actions" && !this.detail && (this.actions[r.api] ?? []).some((x) => ["running", "waiting"].includes(runState(x))))
+      if (r && this.kind === "actions" && !this.detail && (this.actions[r.api] ?? []).some((x) => runState(x) === "running"))
         this.loadActions(r, () => this.repo?.api === r.api, cx).catch(() => {});
     });
   }
@@ -674,6 +700,14 @@ export default class Repository extends View {
       i.user?.login, (i.assignees ?? []).map((a) => a.login), i.head?.ref, i.milestone?.title));
   }
 
+  moreRow(total, t) {
+    const left = total - this.limit;
+    return div().id("show-more").mt(4).h(28).flex_none().flex().items_center().justify_center().rounded(6)
+      .text_size(11.5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { this.limit += LIST_STEP; cx.notify(); })
+      .child(`Show ${Math.min(left, LIST_STEP)} more of ${left}`);
+  }
+
   // What Enter does for each row of the shown list, in order.
   visible() {
     if (this.kind === "branches") return this.branchRows().map((b) => (cx) => this.workOn({ head: { ref: b.name } }, cx));
@@ -695,6 +729,7 @@ export default class Repository extends View {
     if (!n) { this.cursor = -1; return; }
     if (dir < 0 && this.cursor <= 0) { this.cursor = -1; if (this.searching) this.search.focus(); return; }
     this.cursor = Math.min(Math.max(this.cursor + dir, 0), n - 1);
+    if (this.cursor >= this.limit) this.limit = this.cursor + LIST_STEP;
     this.listScroll.scroll_to_item(this.cursor);
   }
 
@@ -973,7 +1008,7 @@ export default class Repository extends View {
       .filter((r, i) => i < KEEP_RUNS || runState(r) === "waiting").map((r) => {
       // Jobs read on demand (GitHub) stay while the run hasn't changed.
       const old = before.get(r.id);
-      return r.jobs === null && old?.jobs && old.updated_at === r.updated_at ? { ...r, jobs: old.jobs } : r;
+      return r.jobs === null && old?.jobs && old.updated_at === r.updated_at && old.jobs.every((j) => "started_at" in j) ? { ...r, jobs: old.jobs } : r;
     });
     this.actions[repo.api] = runs;
     for (const old of Object.keys(this.actions).slice(0, -20)) delete this.actions[old];
@@ -1029,7 +1064,7 @@ export default class Repository extends View {
     const r = this.repo, shown = this.actionRows();
     const prs = (r && this.lists[`${r.api}|open`]?.pulls) || [];
     return this.listBox(v_flex().id("repository-list").absolute().inset_0().overflow_y_scroll().p(6).gap(1))
-      .children(shown.map((run, n) => {
+      .children(shown.slice(0, this.limit).map((run, n) => {
         const state = runState(run), open = this.expanded.has(run.id);
         // Forgejo names a PR run's branch "#518"; GitHub gives the branch, matched to an open PR.
         const prNumber = /^#(\d+)$/.exec(run.branch ?? "")?.[1] ?? prs.find((p) => p.head?.ref === run.branch)?.number;
@@ -1056,6 +1091,13 @@ export default class Repository extends View {
               .when(Boolean(pr), (el) => el.child(div().id(`run-pr-${run.id}`).flex_none().px(5).h(16).flex().items_center().rounded(4)
                 .bg(t.raised).text_color(t.foreground).hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => { cx.stop_propagation(); this.open(pr, cx); }).child(`#${pr}`)))
+              .child((() => {
+                const tm = runTime(run);
+                if (tm.s === null) return div();
+                const color = tm.kind === "queued" ? t.blocked : tm.kind === "running" ? t.working : t.muted;
+                const tip = tm.kind === "queued" ? "Waiting for a runner" : tm.kind === "running" ? "Running for" : "Took";
+                return div().id(`run-time-${run.id}`).flex_none().text_color(color).tooltip(tip).child(tm.kind === "queued" ? `○ ${took(tm.s)}` : `⏱ ${took(tm.s)}`);
+              })())
               .child(div().flex_none().child(ago(run.updated_at)))))
           .when(open, (el) => el.child(v_flex().pl(27).pr(8).pb(6).gap(1)
             .when(run.jobs === null, (el) => el.child(div().h(22).flex().items_center().text_size(11).text_color(t.dim).child("Loading jobs…")))
@@ -1064,8 +1106,11 @@ export default class Repository extends View {
               .text_size(11.5).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Open in browser")
               .on_click(() => this.browse(j.url))
               .child(this.stateMark(j.state, t, 11))
-              .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(j.name))))));
+              .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(j.name))
+              .when(j.state !== "skipped" && Boolean(j.started_at) && secs(j.started_at, j.ended_at) !== null, (el) => el.child(div().flex_none().text_size(10.5)
+                .text_color(j.ended_at ? t.dim : t.working).child(took(secs(j.started_at, j.ended_at)))))))));
       }))
+      .when(shown.length > this.limit, (el) => el.child(this.moreRow(shown.length, t)))
       .when(!shown.length, (el) => el.child(div().p(8).text_color(this.actionsError ? t.ansi1 : t.dim)
         .child(this.actionsError || (this.runFilter ? `No ${RUN_LABEL[this.runFilter]} runs here` : this.query.trim() ? "Nothing matches the search" : this.syncing ? "Loading…" : "No workflow runs"))));
   }
@@ -1083,7 +1128,7 @@ export default class Repository extends View {
   remoteView(t) {
     const rows = this.branchRows();
     return this.listBox(v_flex().id("repository-list").absolute().inset_0().overflow_y_scroll().p(6).gap(1))
-      .children(rows.map(({ name, pr, tree }, n) => {
+      .children(rows.slice(0, this.limit).map(({ name, pr, tree }, n) => {
         const space = tree ? this.spaceAt(tree) : null;
         return h_flex().id(`rb-${name}`).flex_none().h(30).px(8).gap(6).items_center().rounded(7).cursor_pointer()
           .when(n === this.cursor, (el) => el.bg(t.selected))
@@ -1097,6 +1142,7 @@ export default class Repository extends View {
             .bg(t.raised).text_color(t.foreground).hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); this.open(pr.number, cx); }).child(`#${pr.number}`)));
       }))
+      .when(rows.length > this.limit, (el) => el.child(this.moreRow(rows.length, t)))
       .when(!rows.length, (el) => el.child(div().p(8).text_color(t.dim).child(this.query.trim() ? "Nothing matches the search" : this.syncing ? "Loading…" : "No branches")));
   }
 
@@ -1195,7 +1241,8 @@ export default class Repository extends View {
         .when(this.kind === "branches", (el) => el.child(this.remoteView(t)))
         .when(this.kind === "actions", (el) => el.child(this.actionsView(t)))
         .when(!other, (el) => el.child(this.listBox(v_flex().id("repository-list").absolute().inset_0().overflow_y_scroll().p(6).gap(1))
-          .children(shown.map((i, n) => this.item(i, t, cx, n)))
+          .children(shown.slice(0, this.limit).map((i, n) => this.item(i, t, cx, n)))
+          .when(shown.length > this.limit, (el) => el.child(this.moreRow(shown.length, t)))
           .when(!shown.length, (el) => el.child(div().p(8).text_color(this.error && !/^(Not a git repository|No folder|This space's folder was deleted)$/.test(this.error) ? t.ansi1 : t.dim)
             .child(this.error || (this.loading ? "Loading…" : this.query.trim() ? "Nothing matches the search" : this.label ? `Nothing labelled ${this.label} here` : `No ${this.state} ${this.kind === "pulls" ? "pull requests" : "issues"}`))))
           .when(this.more[this.kind] && this.syncing && shown.length > 0, (el) => el.child(h_flex().mt(4).h(28).gap(6).items_center().justify_center()
@@ -1208,7 +1255,7 @@ export default class Repository extends View {
     this.frame = null; // fresh spaces and panes for this frame
     if (!checking() && key() !== this.context) this.refresh(cx);
     const listKey = [this.kind, this.state, this.label, this.workflow, this.runFilter, this.query, this.repo?.api].join("|");
-    if (listKey !== this.listKey) { this.listKey = listKey; this.cursor = -1; }
+    if (listKey !== this.listKey) { this.listKey = listKey; this.cursor = -1; this.limit = LIST_STEP; }
     const t = theme(), r = this.repo;
     return v_flex().id("repository").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(12.5)
