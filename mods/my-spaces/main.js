@@ -416,10 +416,21 @@ export default class Spaces extends View {
       const closed = (this.trees[repo] ?? []).filter((c) => !c.main && !open.has(c.path));
       const entries = [...kids.map((k) => ({ row: k, path: k.g.top })), ...closed.map((c) => ({ row: ghost(c, machine, null), path: c.path }))];
       // A worktree whose folder is inside another worktree's nests under the deepest one.
+      // Each folder's parent is found once (walking every level per folder was quadratic).
       const paths = [...new Set(entries.map((e) => e.path))];
-      const parentOf = (path) => paths.filter((q) => q !== path && path.startsWith(q + "/")).sort((a, b) => b.length - a.length)[0] ?? null;
+      const byFolder = new Set(paths);
+      const parentOf = (path) => {
+        for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) if (byFolder.has(path.slice(0, i))) return path.slice(0, i);
+        return null;
+      };
+      const children = new Map();
+      for (const e of entries) {
+        const p = parentOf(e.path);
+        if (!children.has(p)) children.set(p, []);
+        children.get(p).push(e);
+      }
       const walk = (parent, depth) => {
-        const here = entries.filter((e) => parentOf(e.path) === parent);
+        const here = children.get(parent) ?? [];
         const folders = [...new Set(here.map((e) => e.path))];
         folders.forEach((folder, n) => {
           // Several spaces in one worktree stay together, its nested worktrees after them.
