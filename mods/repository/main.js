@@ -97,6 +97,12 @@ const FORGES = {
       return [...runs.values()];
     },
     jobs: null,
+    // Jobs no runner has taken yet have no task: their runs are listed by status.
+    queued: ["/actions/runs?status=waiting&limit=50", "/actions/runs?status=blocked&limit=50"],
+    queuedOf: (json) => (json?.workflow_runs ?? []).map((x) => ({
+      id: x.index_in_repo, number: x.index_in_repo, title: x.title, workflow: x.workflow_id, event: x.event || x.trigger_event,
+      branch: x.prettyref, url: x.html_url, created_at: x.created, updated_at: x.updated, jobs: [], pending: true,
+    })),
     login: () => "set FORGEJO_TOKEN or run fj auth login",
   },
 };
@@ -113,7 +119,8 @@ function ghState(status, conclusion) {
   return "success";
 }
 // A run is as bad as its worst job: running first, then waiting, failure, cancelled.
-const runState = (r) => r.state ?? RUN_ORDER.find((s) => (r.jobs ?? []).some((j) => j.state === s)) ?? "waiting";
+const runState = (r) => r.state ?? RUN_ORDER.find((s) => (r.jobs ?? []).some((j) => j.state === s) || (s === "waiting" && r.pending)) ?? "waiting";
+const RUN_LABEL = { running: "running", waiting: "queued", failure: "failed", cancelled: "cancelled", success: "success", skipped: "skipped" };
 const KEEP_RUNS = 60;
 
 // Label colors come as "e11d21" or "#e11d21".
@@ -195,6 +202,7 @@ export default class Repository extends View {
     this.expanded = new Set(); // run ids whose jobs are shown
     this.jobsLoading = new Set(); // run ids whose jobs are being read
     this.workflow = null; // the Actions tab's workflow filter
+    this.runFilter = null; // the Actions tab's status filter (a RUN_ORDER state)
     if (checking()) return;
     // A running timer's clock (data, not animation): once a second, only while one runs.
     cx.timer.every(1000, (cx) => { if (Object.values(this.timers).some((x) => x.started)) cx.notify(); });
@@ -949,9 +957,20 @@ export default class Repository extends View {
       cx.notify();
       return;
     }
+    const merged = new Map(f.runsOf(json).map((r) => [r.id, r]));
+    for (const path of f.queued ?? []) {
+      const got = await this.get(path).catch(() => null);
+      if (!alive()) return;
+      for (const q of f.queuedOf(got)) {
+        const r = merged.get(q.id);
+        if (r) r.pending = true; // some jobs ran, others still wait for a runner
+        else merged.set(q.id, q);
+      }
+    }
     const before = new Map((this.actions[repo.api] ?? []).map((r) => [r.id, r]));
     // Newest first by time: GitHub numbers runs per workflow, not per repository.
-    const runs = f.runsOf(json).sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? "") || b.number - a.number).slice(0, KEEP_RUNS).map((r) => {
+    const runs = [...merged.values()].sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? "") || b.number - a.number)
+      .filter((r, i) => i < KEEP_RUNS || runState(r) === "waiting").map((r) => {
       // Jobs read on demand (GitHub) stay while the run hasn't changed.
       const old = before.get(r.id);
       return r.jobs === null && old?.jobs && old.updated_at === r.updated_at ? { ...r, jobs: old.jobs } : r;
@@ -996,8 +1015,14 @@ export default class Repository extends View {
 
   actionRows() {
     const r = this.repo, runs = (r && this.actions[r.api]) || [];
+    return this.actionBase(runs).filter((x) => !this.runFilter || runState(x) === this.runFilter);
+  }
+
+  // Runs matching the workflow filter and the search; the status filter comes after,
+  // so its chips can count each status.
+  actionBase(runs) {
     return (this.workflow ? runs.filter((x) => x.workflow === this.workflow) : runs)
-      .filter((x) => this.matches(x.title, x.workflow, x.branch, x.event, `#${x.number}`, String(x.number), (x.jobs ?? []).map((j) => j.name)));
+      .filter((x) => this.matches(x.title, x.workflow, x.branch, x.event, `#${x.number}`, String(x.number), RUN_LABEL[runState(x)], (x.jobs ?? []).map((j) => j.name)));
   }
 
   actionsView(t) {
@@ -1034,6 +1059,7 @@ export default class Repository extends View {
               .child(div().flex_none().child(ago(run.updated_at)))))
           .when(open, (el) => el.child(v_flex().pl(27).pr(8).pb(6).gap(1)
             .when(run.jobs === null, (el) => el.child(div().h(22).flex().items_center().text_size(11).text_color(t.dim).child("Loading jobs…")))
+            .when(Array.isArray(run.jobs) && !run.jobs.length && Boolean(run.pending), (el) => el.child(div().h(22).flex().items_center().text_size(11).text_color(t.dim).child("Waiting for a runner")))
             .children((run.jobs ?? []).map((j, i) => h_flex().id(`job-${run.id}-${i}`).h(24).px(6).gap(7).items_center().rounded(5)
               .text_size(11.5).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Open in browser")
               .on_click(() => this.browse(j.url))
@@ -1041,7 +1067,7 @@ export default class Repository extends View {
               .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(j.name))))));
       }))
       .when(!shown.length, (el) => el.child(div().p(8).text_color(this.actionsError ? t.ansi1 : t.dim)
-        .child(this.actionsError || (this.query.trim() ? "Nothing matches the search" : this.syncing ? "Loading…" : "No workflow runs"))));
+        .child(this.actionsError || (this.runFilter ? `No ${RUN_LABEL[this.runFilter]} runs here` : this.query.trim() ? "Nothing matches the search" : this.syncing ? "Loading…" : "No workflow runs"))));
   }
 
   // The forge's branches: each with its open PR and, when checked out here, its worktree's space.
@@ -1079,6 +1105,7 @@ export default class Repository extends View {
     const shown = other ? [] : this.shown();
     const runs = (this.repo && this.actions[this.repo.api]) || [];
     const running = runs.filter((x) => runState(x) === "running").length;
+    const queued = runs.filter((x) => runState(x) === "waiting").length;
     const workflows = [...new Set(runs.map((x) => x.workflow).filter(Boolean))].sort();
     const labels = [...new Set((this.items[this.kind] ?? []).flatMap((i) => (i.labels ?? []).map((l) => l.name)))].sort();
     const colorOf = Object.fromEntries((this.items[this.kind] ?? []).flatMap((i) => (i.labels ?? []).map((l) => [l.name, l.color])));
@@ -1107,7 +1134,8 @@ export default class Repository extends View {
         .child(tab("branches", "Branches", ((this.repo && this.remotes[this.repo.api]) || []).length))
         .child(tab("actions", "Actions", null, (el) => el.when(running > 0, (el) => el
           .child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900))
-          .child(div().text_size(10.5).text_color(t.dim).child(String(running))))))
+          .child(div().text_size(10.5).text_color(t.dim).child(String(running))))
+          .when(queued > 0, (el) => el.child(div().text_size(10.5).text_color(t.blocked).tooltip(`${queued} queued`).child(`○ ${queued}`)))))
         .child(div().flex_1())
         .child(div().id("search-toggle").size(26).flex().flex_none().items_center().justify_center().rounded(6).cursor_pointer()
           .bg(this.searching ? t.selected : t.background).text_color(this.searching || this.query ? t.foreground : t.dim)
@@ -1142,6 +1170,20 @@ export default class Repository extends View {
             .border_1().border_color(on ? c : t.border).bg(on ? c + "33" : t.background).text_color(on ? t.foreground : t.muted)
             .hover((s) => s.border_color(c)).on_click((_e, cx) => { this.label = on ? null : name; cx.notify(); }).child(name);
         }))))
+      .when(this.kind === "actions" && runs.length > 0, (el) => {
+        // Status chips: only states present, each with its count under the other filters.
+        const counts = {};
+        for (const x of this.actionBase(runs)) counts[runState(x)] = (counts[runState(x)] ?? 0) + 1;
+        const states = RUN_ORDER.filter((st) => counts[st] || this.runFilter === st);
+        return el.child(h_flex().flex_none().px(8).py(6).gap(4).flex_wrap().items_center().border_b(1).border_color(t.border)
+          .children(states.map((st) => {
+            const on = this.runFilter === st;
+            return h_flex().id(`rs-${st}`).px(6).h(20).gap(4).items_center().rounded(4).text_size(10.5).cursor_pointer()
+              .border_1().border_color(on ? t.accent : t.border).bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.muted)
+              .hover((s) => s.border_color(t.accent)).on_click((_e, cx) => { this.runFilter = on ? null : st; cx.notify(); })
+              .child(this.stateMark(st, t, 10)).child(RUN_LABEL[st]).child(div().text_color(t.dim).child(String(counts[st] ?? 0)));
+          })));
+      })
       .when(this.kind === "actions" && workflows.length > 1, (el) => el.child(h_flex().flex_none().px(8).py(6).gap(4).flex_wrap().border_b(1).border_color(t.border)
         .children(workflows.map((name) => {
           const on = this.workflow === name;
@@ -1165,7 +1207,7 @@ export default class Repository extends View {
   render(cx) {
     this.frame = null; // fresh spaces and panes for this frame
     if (!checking() && key() !== this.context) this.refresh(cx);
-    const listKey = [this.kind, this.state, this.label, this.workflow, this.query, this.repo?.api].join("|");
+    const listKey = [this.kind, this.state, this.label, this.workflow, this.runFilter, this.query, this.repo?.api].join("|");
     if (listKey !== this.listKey) { this.listKey = listKey; this.cursor = -1; }
     const t = theme(), r = this.repo;
     return v_flex().id("repository").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
