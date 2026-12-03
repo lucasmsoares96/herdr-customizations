@@ -147,8 +147,8 @@ function runTime(r) {
   const jobs = (r.jobs ?? []).filter((j) => j.started_at && j.state !== "skipped" && j.state !== "waiting");
   const first = jobs.length ? jobs.map((j) => j.started_at).sort()[0] : r.started_at;
   if (state === "running") {
-    // Total time the run has been running, without the time spent waiting for runners.
-    return { kind: "running", s: jobs.length ? busyTime(jobs) : secs(r.started_at), span: secs(first) };
+    // Total time since its first job started (still counting); `exec`: time jobs actually ran.
+    return { kind: "running", s: secs(first), exec: jobs.length ? busyTime(jobs) : null };
   }
   if (state === "waiting") {
     // Waiting for a runner since its last job ended, or since the run was created.
@@ -156,7 +156,7 @@ function runTime(r) {
     return { kind: "queued", s: secs(ends.pop() ?? r.created_at) };
   }
   const end = (jobs.length ? jobs.map((j) => j.ended_at).filter(Boolean).sort().pop() : r.ended_at) ?? r.updated_at;
-  return { kind: "took", s: jobs.length ? busyTime(jobs) : secs(first, end), span: secs(first, end) };
+  return { kind: "took", s: secs(first, end), exec: jobs.length ? busyTime(jobs) : null };
 }
 // Rows built per render. A row costs ~0.2 ms in the script engine and Herdr interrupts
 // a render that runs too long (more so on a loaded machine), so long lists grow on demand.
@@ -1121,8 +1121,8 @@ export default class Repository extends View {
                 const tm = runTime(run);
                 if (tm.s === null) return div();
                 const color = tm.kind === "queued" ? t.blocked : tm.kind === "running" ? t.working : t.muted;
-                const waited = tm.span && tm.span - tm.s > 60 ? ` (${took(tm.span)} since it started, waiting for runners in between)` : "";
-                const tip = tm.kind === "queued" ? "Waiting for a runner" : `${tm.kind === "running" ? "Running for" : "Ran for"} ${took(tm.s)}${waited}`;
+                const exec = tm.exec && tm.s - tm.exec > 60 ? ` (jobs executing ${took(tm.exec)}, the rest waiting for runners)` : "";
+                const tip = tm.kind === "queued" ? "Waiting for a runner" : `${tm.kind === "running" ? "Running for" : "Took"} ${took(tm.s)}${exec}`;
                 return div().id(`run-time-${run.id}`).flex_none().text_color(color).tooltip(tip).child(tm.kind === "queued" ? `○ ${took(tm.s)}` : `⏱ ${took(tm.s)}`);
               })())
               .child(div().flex_none().child(ago(run.updated_at)))))
