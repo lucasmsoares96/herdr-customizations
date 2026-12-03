@@ -1121,13 +1121,14 @@ export default class Repository extends View {
                 const tm = runTime(run);
                 if (tm.s === null) return div();
                 const color = tm.kind === "queued" ? t.blocked : tm.kind === "running" ? t.working : t.muted;
-                const waited = tm.kind !== "queued" && tm.exec !== null && tm.exec !== undefined && tm.s - tm.exec > 60 ? tm.s - tm.exec : 0;
-                const tip = tm.kind === "queued" ? "Waiting for a runner"
-                  : `${tm.kind === "running" ? "Running for" : "Took"} ${took(tm.s)}${waited ? `: jobs executing ${took(tm.exec)}, waiting for runners ${took(waited)}` : ""}`;
-                const total = div().flex_none().text_color(color).child(tm.kind === "queued" ? `○ ${took(tm.s)}` : `⏱ ${took(tm.s)}`);
-                // Time spent waiting for runners between jobs, part of the total above.
-                return h_flex().id(`run-time-${run.id}`).flex_none().gap(4).items_center().tooltip(tip).child(total)
-                  .when(waited > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`(○ ${took(waited)} na fila)`)));
+                if (tm.kind === "queued") return div().id(`run-time-${run.id}`).flex_none().text_color(color).tooltip("Waiting for a runner").child(`○ ${took(tm.s)}`);
+                // Execution time / time waiting for runners between jobs (together, the run's total).
+                const exec = tm.exec ?? tm.s, waited = tm.exec != null ? Math.max(0, tm.s - tm.exec) : 0;
+                const tip = `Total ${took(tm.s)}: executing ${took(exec)}, waiting for runners between jobs ${took(waited)}`;
+                return h_flex().id(`run-time-${run.id}`).flex_none().gap(4).items_center().tooltip(tip)
+                  .child(div().flex_none().text_color(color).child(`⏱ ${took(exec)}`))
+                  .when(Math.round(waited) >= 1, (el) => el.child(div().flex_none().text_color(t.dim).child("/"))
+                    .child(div().flex_none().text_color(t.blocked).child(`○ ${took(waited)}`)));
               })())
               .child(div().flex_none().child(ago(run.updated_at)))))
           .when(open, (el) => el.child(v_flex().pl(27).pr(8).pb(6).gap(1)
