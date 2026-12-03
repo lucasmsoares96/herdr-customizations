@@ -131,12 +131,22 @@ const took = (s) => { s = Math.round(s); const h = Math.floor(s / 3600), m = Mat
 // A run's time: from its first job's start to its last job's end (still counting while it
 // runs), or how long it has waited for a runner. { kind: "took" | "running" | "queued", s }.
 function runTime(r) {
+  const state = runState(r);
   const jobs = (r.jobs ?? []).filter((j) => j.started_at && j.state !== "skipped");
+  if (state === "running") {
+    // How long the job running now has run, not the run's whole span.
+    const active = jobs.filter((j) => j.state === "running" && !j.ended_at);
+    const start = active.length ? active.map((j) => j.started_at).sort()[0] : r.started_at;
+    return { kind: "running", s: secs(start), job: active.length === 1 ? active[0].name : null };
+  }
+  if (state === "waiting") {
+    // Waiting for a runner since its last job ended, or since the run was created.
+    const ends = jobs.map((j) => j.ended_at).filter(Boolean).sort();
+    return { kind: "queued", s: secs(ends.pop() ?? r.created_at) };
+  }
   const start = jobs.length ? jobs.map((j) => j.started_at).sort()[0] : r.started_at;
-  const open = r.pending || jobs.some((j) => !j.ended_at) || (!jobs.length && !r.ended_at);
-  if (!start) return { kind: "queued", s: secs(r.created_at) };
-  const end = open ? null : jobs.length ? jobs.map((j) => j.ended_at).sort().pop() : r.ended_at;
-  return { kind: open ? "running" : "took", s: secs(start, end) };
+  const end = (jobs.length ? jobs.map((j) => j.ended_at).filter(Boolean).sort().pop() : r.ended_at) ?? r.updated_at;
+  return { kind: "took", s: secs(start, end) };
 }
 // Rows built per render. A row costs ~0.2 ms in the script engine and Herdr interrupts
 // a render that runs too long (more so on a loaded machine), so long lists grow on demand.
@@ -1050,7 +1060,10 @@ export default class Repository extends View {
 
   actionRows() {
     const r = this.repo, runs = (r && this.actions[r.api]) || [];
-    return this.actionBase(runs).filter((x) => !this.runFilter || runState(x) === this.runFilter);
+    const list = this.actionBase(runs).filter((x) => !this.runFilter || runState(x) === this.runFilter);
+    if (this.runFilter) return list;
+    // Grouped by status in RUN_ORDER (running, queued, failed, ...), newest first in each.
+    return list.map((x, i) => [x, RUN_ORDER.indexOf(runState(x)), i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map((p) => p[0]);
   }
 
   // Runs matching the workflow filter and the search; the status filter comes after,
@@ -1063,16 +1076,19 @@ export default class Repository extends View {
   actionsView(t) {
     const r = this.repo, shown = this.actionRows();
     const prs = (r && this.lists[`${r.api}|open`]?.pulls) || [];
+    const groupSize = {};
+    for (const x of shown) groupSize[runState(x)] = (groupSize[runState(x)] ?? 0) + 1;
     return this.listBox(v_flex().id("repository-list").absolute().inset_0().overflow_y_scroll().p(6).gap(1))
       .children(shown.slice(0, this.limit).map((run, n) => {
         const state = runState(run), open = this.expanded.has(run.id);
+        const heads = !this.runFilter && (n === 0 || runState(shown[n - 1]) !== state);
         // Forgejo names a PR run's branch "#518"; GitHub gives the branch, matched to an open PR.
         const prNumber = /^#(\d+)$/.exec(run.branch ?? "")?.[1] ?? prs.find((p) => p.head?.ref === run.branch)?.number;
         const pr = prNumber ? Number(prNumber) : null;
         const branch = pr && /^#/.test(run.branch ?? "") ? prs.find((p) => p.number === pr)?.head?.ref ?? null : run.branch;
         const tree = branch ? this.branches[branch] : null;
         const space = tree ? this.spaceAt(tree) : null;
-        return v_flex().id(`run-${run.id}`).flex_none().rounded(7).when(n === this.cursor, (el) => el.bg(t.selected))
+        const card = v_flex().id(`run-${run.id}`).flex_none().rounded(7).when(n === this.cursor, (el) => el.bg(t.selected))
           .child(v_flex().id(`run-head-${run.id}`).px(8).py(6).gap(3).rounded(7).cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.toggleRun(run, cx))
             .child(h_flex().gap(7).items_center()
@@ -1095,7 +1111,7 @@ export default class Repository extends View {
                 const tm = runTime(run);
                 if (tm.s === null) return div();
                 const color = tm.kind === "queued" ? t.blocked : tm.kind === "running" ? t.working : t.muted;
-                const tip = tm.kind === "queued" ? "Waiting for a runner" : tm.kind === "running" ? "Running for" : "Took";
+                const tip = tm.kind === "queued" ? "Waiting for a runner" : tm.kind === "running" ? (tm.job ? `Running ${tm.job}` : "Running") : "Took";
                 return div().id(`run-time-${run.id}`).flex_none().text_color(color).tooltip(tip).child(tm.kind === "queued" ? `○ ${took(tm.s)}` : `⏱ ${took(tm.s)}`);
               })())
               .child(div().flex_none().child(ago(run.updated_at)))))
@@ -1109,6 +1125,11 @@ export default class Repository extends View {
               .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(j.name))
               .when(j.state !== "skipped" && Boolean(j.started_at) && secs(j.started_at, j.ended_at) !== null, (el) => el.child(div().flex_none().text_size(10.5)
                 .text_color(j.ended_at ? t.dim : t.working).child(took(secs(j.started_at, j.ended_at)))))))));
+        if (!heads) return card;
+        return v_flex().id(`run-group-${run.id}`).flex_none()
+          .child(h_flex().h(24).px(8).pt(n ? 6 : 0).gap(6).items_center().text_size(10.5).font_semibold().text_color(t.dim)
+            .child(this.stateMark(state, t, 10)).child(`${RUN_LABEL[state].toUpperCase()} · ${groupSize[state] ?? 0}`))
+          .child(card);
       }))
       .when(shown.length > this.limit, (el) => el.child(this.moreRow(shown.length, t)))
       .when(!shown.length, (el) => el.child(div().p(8).text_color(this.actionsError ? t.ansi1 : t.dim)
