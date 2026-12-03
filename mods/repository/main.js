@@ -130,23 +130,33 @@ const secs = (from, to) => { const a = Date.parse(from ?? ""), b = to ? Date.par
 const took = (s) => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h}h ${pad(m)}m` : m ? `${m}m ${pad(s % 60)}s` : `${s}s`; };
 // A run's time: from its first job's start to its last job's end (still counting while it
 // runs), or how long it has waited for a runner. { kind: "took" | "running" | "queued", s }.
+// Seconds during which at least one job ran: the union of the jobs' spans, so waiting for a
+// runner between jobs doesn't count and jobs running side by side count once.
+function busyTime(jobs) {
+  const spans = jobs.map((j) => [Date.parse(j.started_at), j.ended_at ? Date.parse(j.ended_at) : Date.now()])
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b >= a).sort((x, y) => x[0] - y[0]);
+  if (!spans.length) return null;
+  let total = 0, cur = spans[0].slice();
+  for (const [a, b] of spans.slice(1)) {
+    if (a > cur[1]) { total += cur[1] - cur[0]; cur = [a, b]; } else cur[1] = Math.max(cur[1], b);
+  }
+  return (total + cur[1] - cur[0]) / 1000;
+}
 function runTime(r) {
   const state = runState(r);
-  const jobs = (r.jobs ?? []).filter((j) => j.started_at && j.state !== "skipped");
+  const jobs = (r.jobs ?? []).filter((j) => j.started_at && j.state !== "skipped" && j.state !== "waiting");
+  const first = jobs.length ? jobs.map((j) => j.started_at).sort()[0] : r.started_at;
   if (state === "running") {
-    // How long the job running now has run, not the run's whole span.
-    const active = jobs.filter((j) => j.state === "running" && !j.ended_at);
-    const start = active.length ? active.map((j) => j.started_at).sort()[0] : r.started_at;
-    return { kind: "running", s: secs(start), job: active.length === 1 ? active[0].name : null };
+    // Total time the run has been running, without the time spent waiting for runners.
+    return { kind: "running", s: jobs.length ? busyTime(jobs) : secs(r.started_at), span: secs(first) };
   }
   if (state === "waiting") {
     // Waiting for a runner since its last job ended, or since the run was created.
     const ends = jobs.map((j) => j.ended_at).filter(Boolean).sort();
     return { kind: "queued", s: secs(ends.pop() ?? r.created_at) };
   }
-  const start = jobs.length ? jobs.map((j) => j.started_at).sort()[0] : r.started_at;
   const end = (jobs.length ? jobs.map((j) => j.ended_at).filter(Boolean).sort().pop() : r.ended_at) ?? r.updated_at;
-  return { kind: "took", s: secs(start, end) };
+  return { kind: "took", s: jobs.length ? busyTime(jobs) : secs(first, end), span: secs(first, end) };
 }
 // Rows built per render. A row costs ~0.2 ms in the script engine and Herdr interrupts
 // a render that runs too long (more so on a loaded machine), so long lists grow on demand.
@@ -1111,7 +1121,8 @@ export default class Repository extends View {
                 const tm = runTime(run);
                 if (tm.s === null) return div();
                 const color = tm.kind === "queued" ? t.blocked : tm.kind === "running" ? t.working : t.muted;
-                const tip = tm.kind === "queued" ? "Waiting for a runner" : tm.kind === "running" ? (tm.job ? `Running ${tm.job}` : "Running") : "Took";
+                const waited = tm.span && tm.span - tm.s > 60 ? ` (${took(tm.span)} since it started, waiting for runners in between)` : "";
+                const tip = tm.kind === "queued" ? "Waiting for a runner" : `${tm.kind === "running" ? "Running for" : "Ran for"} ${took(tm.s)}${waited}`;
                 return div().id(`run-time-${run.id}`).flex_none().text_color(color).tooltip(tip).child(tm.kind === "queued" ? `○ ${took(tm.s)}` : `⏱ ${took(tm.s)}`);
               })())
               .child(div().flex_none().child(ago(run.updated_at)))))
