@@ -7,9 +7,9 @@
 // Issue timers live in shared "repository.timers" (the panel's rows and this tab both drive them).
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, TextView } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, TextView, TextareaState, Textarea } from "gpui-base";
 import { spaces, panes, exec, theme, run, openOverlay, checking, window, notify, shared, setShared } from "herdr";
-import { FORGES, forgeOf, runState, runTime, RUN_LABEL, secs, took, clock, duration, hex, ago, parentOf, stored, store, slim, slimRef, slimComment, findToken } from "./forge.js";
+import { FORGES, forgeOf, runState, runTime, RUN_LABEL, secs, took, clock, duration, hex, ago, parentOf, stored, store, slim, slimRef, slimComment, slimReview, slimLine, evComment, timelineOf, findToken } from "./forge.js";
 
 const KEEP_DETAILS = 120;
 
@@ -21,6 +21,9 @@ export default class RepoView extends View {
     this.tokens = {};
     this.timers = shared("repository.timers") ?? {};
     this.sending = new Set();
+    this.busy = null; // the write in flight (one at a time): "comment" | "approve" | "changes" | "merge"
+    this.method = "merge"; this.confirm = false; // merge method chosen, and whether its confirmation is showing
+    this.box = TextareaState.new({ placeholder: "Write a comment or a review message…", rows: 4 });
     if (checking()) return;
     // A running timer's clock, or a running run's: data, once a second, only while one runs.
     cx.timer.every(1000, (cx) => {
@@ -32,9 +35,15 @@ export default class RepoView extends View {
 
   // ---- forge access ----
 
-  async get(repo, path) {
-    const f = forgeOf(repo), k = `${repo.forge}|${repo.host}`;
-    const send = async (token) => fetch(`${repo.api}${path}`, { headers: f.headers(token) });
+  get(repo, path) { return this.call(repo, "GET", path); }
+
+  // Any request to the forge. Writes are never retried after a network failure (they
+  // may have gone through); a 401 re-reads the token once.
+  async call(repo, method, path, body) {
+    const f = forgeOf(repo), k = `${repo.forge}|${repo.host}`, write = method !== "GET";
+    const send = async (token) => fetch(`${repo.api}${path}`, write
+      ? { method, headers: { ...f.headers(token), "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) }
+      : { headers: f.headers(token) });
     this.tokens[k] ??= await findToken(repo.forge ?? "forgejo", repo.host);
     if (!this.tokens[k]) throw new Error(`No ${f.name} token for ${repo.host}: ${f.login(repo.host)}`);
     let res;
@@ -48,7 +57,7 @@ export default class RepoView extends View {
         }
         break;
       } catch (e) {
-        if (attempt < 3) continue;
+        if (!write && attempt < 3) continue;
         throw new Error(`Couldn't reach ${repo.host}`);
       }
     }
@@ -58,7 +67,9 @@ export default class RepoView extends View {
       if (res.status === 401) { delete this.tokens[k]; throw new Error(`${f.name} refused the token (401)`); }
       throw new Error(`${f.name} answered ${res.status}${why ? `: ${why}` : ""}`);
     }
-    return res.json();
+    if (!write) return res.json();
+    const text = await res.text();
+    try { return text ? JSON.parse(text) : null; } catch { return null; }
   }
 
   async readDetail(repo, n, isPull) {
@@ -73,7 +84,16 @@ export default class RepoView extends View {
     if (pull === undefined) pull = isPull !== false && item.pull_request ? await this.get(repo, `/pulls/${n}`).catch(() => null) : null;
     const spent = {};
     for (const x of times ?? []) spent[x.user_name ?? "?"] = (spent[x.user_name ?? "?"] ?? 0) + (x.time ?? 0);
-    const d = { item: slim(item, true), pull: pull ? slim(pull) : null, comments: comments.map(slimComment), blockers: blockers.map(slimRef), blocks: blocks.map(slimRef),
+    let events = timelineOf(comments, [], []);
+    if (pull || item.pull_request) {
+      const reviews = await this.get(repo, `/pulls/${n}/reviews`).then((r) => r.map(slimReview)).catch(() => []);
+      let lines = [];
+      if (f.lineComments) lines = await this.get(repo, f.lineComments(n)).then((r) => r.map(slimLine)).catch(() => []);
+      else lines = (await Promise.all(reviews.filter((r) => r.count > 0).slice(0, 30).map((r) =>
+        this.get(repo, `/pulls/${n}/reviews/${r.id}/comments`).then((c) => c.map(slimLine)).catch(() => [])))).flat();
+      events = timelineOf(comments, reviews, lines);
+    }
+    const d = { item: slim(item, true), pull: pull ? slim(pull) : null, comments: comments.map(slimComment), events, blockers: blockers.map(slimRef), blocks: blocks.map(slimRef),
       spent: times ? Object.entries(spent).map(([user, seconds]) => ({ user, seconds })).sort((a, b) => b.seconds - a.seconds) : null };
     store(`detail:${k}`, d);
     const seen = stored("details", {});
@@ -99,7 +119,7 @@ export default class RepoView extends View {
   load(it, cx, quiet = false) {
     const at = it.at, repo = it.repo;
     const alive = () => shared("repository.item")?.at === at;
-    if (!quiet) { this.d = null; this.runData = null; this.info = null; }
+    if (!quiet) { this.d = null; this.runData = null; this.info = null; this.confirm = false; this.box.set_value(""); }
     if (it.kind === "issue" || it.kind === "pull") {
       if (!quiet) {
         const cached = stored(`detail:${repo.api}#${it.number}`, null);
@@ -196,6 +216,40 @@ export default class RepoView extends View {
       cx.notify();
     });
     cx.notify();
+  }
+
+  // ---- writes: comment, review, merge ----
+
+  // One at a time. After it, the PR's detail is read again and the result notified.
+  write(kind, it, cx) {
+    if (this.busy) return;
+    const repo = it.repo, n = it.number, f = forgeOf(repo), text = this.box.value().trim();
+    let method = "POST", path, body, ok, what, clear = true;
+    if (kind === "comment") {
+      if (!text) return;
+      path = `/issues/${n}/comments`; body = { body: text }; ok = "Comment posted"; what = "post the comment";
+    } else if (kind === "approve" || kind === "changes") {
+      if (kind === "changes" && !text) { notify({ title: "Say what to change", body: "Write it in the box first: a change request needs a message.", level: "warning", timeout: 5000 }); return; }
+      path = `/pulls/${n}/reviews`; body = { event: kind === "approve" ? f.approve : "REQUEST_CHANGES", ...(text ? { body: text } : {}) };
+      ok = kind === "approve" ? "Approved" : "Changes requested"; what = kind === "approve" ? "approve" : "request changes";
+    } else if (kind === "merge") {
+      method = f.mergeVerb; path = `/pulls/${n}/merge`; body = f.mergeBody(this.method); ok = "Merged"; what = "merge"; clear = false;
+    } else return;
+    this.busy = kind; this.confirm = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.call(repo, method, path, body);
+        if (clear) this.box.set_value("");
+        notify({ title: typeof r?.message === "string" && r.message ? r.message : ok, body: `#${n}${it.title ? ` ${it.title}` : ""}`, level: "success", timeout: 4000 });
+        const cur = shared("repository.item");
+        if (cur?.at === it.at) this.load(cur, cx, true);
+      } catch (e) {
+        notify({ title: `Couldn't ${what}`, body: String(e.message ?? e), level: "error", timeout: 8000 });
+      }
+      this.busy = null;
+      cx.notify();
+    });
   }
 
   // ---- time tracking (Forgejo): timers are shared with the panel ----
@@ -304,6 +358,66 @@ export default class RepoView extends View {
       .hover((s) => s.bg(primary ? t.solid : t.hover)).on_click(action).child(label);
   }
 
+  // A button that does nothing, with why (tooltip) when given.
+  off(id, label, t, why) {
+    return div().id(id).h(26).px(10).flex().flex_none().items_center().rounded(6).text_size(11.5).opacity(0.45).cursor_not_allowed()
+      .bg(t.raised).text_color(t.foreground).when(Boolean(why), (el) => el.tooltip(why)).child(label);
+  }
+
+  // Active unless `blocked` (a reason string, or true for no reason).
+  act(id, label, t, blocked, action, primary = false) {
+    return blocked ? this.off(id, label, t, typeof blocked === "string" ? blocked : null) : this.button(id, label, t, action, primary);
+  }
+
+  // Merge: method, then a confirmation step before anything is sent.
+  mergeBox(it, i, pull, t) {
+    const closed = pull.merged || i.state !== "open", busy = Boolean(this.busy);
+    const why = pull.merged ? "Already merged" : i.state !== "open" ? "Closed" : pull.draft ? "Draft: mark it ready first"
+      : pull.mergeable === false ? "Not mergeable: conflicts with the base branch" : null;
+    const hint = !why && pull.mergeable_state === "blocked" ? "GitHub reports the merge as blocked (required reviews or checks); it may refuse." : !why && pull.mergeable_state === "behind" ? "Behind the base branch." : null;
+    const METHODS = ["merge", "squash", "rebase"];
+    return v_flex().gap(6)
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(h_flex().flex_none().rounded(6).border_1().border_color(t.border).overflow_hidden()
+          .children(METHODS.map((m) => div().id(`mm-${m}`).h(24).px(9).flex().items_center().text_size(11.5)
+            .bg(this.method === m ? t.solid : t.background).text_color(this.method === m ? t.solid_foreground : t.muted)
+            .when(!closed && !busy, (el) => el.cursor_pointer().on_click((_e, cx) => { this.method = m; this.confirm = false; cx.notify(); }))
+            .child(m))))
+        .child(this.confirm && !why ? null : this.act("merge", "Merge…", t, why ?? (busy ? "Another request is in flight" : false), (_e, cx) => { this.confirm = true; cx.notify(); }, true))
+        .when(Boolean(why), (el) => el.child(div().min_w(0).text_size(11).text_color(closed ? t.dim : t.ansi1).child(why))))
+      .when(this.confirm && !why, (el) => el.child(h_flex().gap(6).items_center().flex_wrap().p(6).rounded(6).bg(t.raised)
+        .child(div().min_w(0).text_size(11.5).child(`${this.method === "merge" ? "Merge" : this.method === "squash" ? "Squash and merge" : "Rebase and merge"} #${i.number} into ${pull.base?.ref ?? "base"}? This can't be undone.`))
+        .child(this.act("merge-go", busy ? "Merging…" : "Confirm merge", t, busy, (_e, cx) => this.write("merge", it, cx), true))
+        .child(this.button("merge-no", "Cancel", t, (_e, cx) => { this.confirm = false; cx.notify(); }))))
+      .when(Boolean(hint), (el) => el.child(div().text_size(11).text_color(t.dim).child(hint)));
+  }
+
+  // Comment box with Comment, Approve, Request changes.
+  replyBox(it, i, pull, t) {
+    const busy = Boolean(this.busy), review = Boolean(pull) && i.state === "open" && !pull.merged;
+    const wait = busy ? "Another request is in flight" : false;
+    return v_flex().mt(12).gap(6)
+      .child(div().p(6).rounded(7).border_1().border_color(t.input).bg(t.surface)
+        .child(Textarea.new(this.box).w_full().h(84).text_size(12.5).text_color(t.foreground)))
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(this.act("comment", this.busy === "comment" ? "Sending…" : "Comment", t, wait, (_e, cx) => this.write("comment", it, cx), true))
+        .when(review, (el) => el
+          .child(this.act("approve", this.busy === "approve" ? "Sending…" : "Approve", t, wait, (_e, cx) => this.write("approve", it, cx)))
+          .child(this.act("changes", this.busy === "changes" ? "Sending…" : "Request changes", t, wait, (_e, cx) => this.write("changes", it, cx)))));
+  }
+
+  event(e, t) {
+    const who = e.user?.login ?? "";
+    const verdict = { approved: ["approved", t.ansi2], changes: ["requested changes", t.ansi1], comment: ["reviewed", t.dim], dismissed: ["review dismissed", t.dim] }[e.state];
+    return v_flex().mt(6).p(8).gap(4).rounded(7).border_1().border_color(e.state === "changes" ? t.ansi1 + "88" : e.state === "approved" ? t.ansi2 + "88" : t.border).text_size(13)
+      .child(h_flex().gap(6).items_center().flex_wrap().text_size(11).text_color(t.dim)
+        .child(div().child(who))
+        .when(e.k === "review" && Boolean(verdict), (el) => el.child(div().font_semibold().text_color(verdict[1]).child(verdict[0])))
+        .when(e.k === "line", (el) => el.child(div().min_w(0).truncate().font_family("JetBrains Mono").text_color(t.muted).child(`${e.path ?? ""}${e.line ? `:${e.line}` : ""}`)))
+        .child(div().child(`· ${ago(e.at)}`)))
+      .when(Boolean(e.body?.trim()), (el) => el.child(TextView.markdown(`ev-${e.k}-${e.id}-${e.upd ?? ""}`, e.body).w_full()));
+  }
+
   section(title, t) { return div().pt(10).pb(3).text_size(10.5).font_semibold().text_color(t.dim).child(title); }
 
   ref(n, t) {
@@ -343,6 +457,7 @@ export default class RepoView extends View {
     const tree = ref ? this.trees[ref] : null;
     const space = tree ? this.spaceAt(tree, repo) : null;
     const head = i ?? { number: it.number, title: it.title };
+    const events = d.events ?? d.comments.map(evComment);
     const tracks = repo.forge === "forgejo" && Boolean(i) && !pull && !i.pull_request;
     return v_flex().size_full().min_h(0)
       .child(this.bar(t, `#${head.number} ${head.title ?? ""}`,
@@ -372,7 +487,8 @@ export default class RepoView extends View {
             .child(div().min_w(0).truncate().child(`${pull.head?.label ?? ref} → ${pull.base?.ref ?? ""}`)))
           .when(sameRepo && Boolean(ref) && !pull.merged, (el) => el.child(h_flex().gap(6).items_center()
             .child(this.button("work", space ? `Go to ${space.name}` : tree ? "Open space at worktree" : "Create worktree", t, (_e, cx) => this.workOn(ref, repo, cx), true))
-            .when(Boolean(this.note), (el) => el.child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(this.note))))) : null,
+            .when(Boolean(this.note), (el) => el.child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(this.note)))))
+          .child(this.mergeBox(it, i, pull, t)) : null,
         parent ? this.section("PART OF", t) : null,
         parent ? this.ref(parent, t) : null,
         d.blockers.length > 0 ? this.section(openBlockers.length ? `BLOCKED BY · ${openBlockers.length} open` : "BLOCKED BY · all closed", t) : null,
@@ -383,10 +499,9 @@ export default class RepoView extends View {
           .child(i.body?.trim() ? TextView.markdown(`body-${i.number}-${i.updated_at}`, i.body).w_full() : div().text_color(t.dim).child("No description.")) : null,
         d.loading && !d.cached ? div().pt(10).text_color(t.dim).child("Loading comments…") : null,
         d.error && i ? div().pt(10).text_size(11).text_color(t.ansi1).child(d.error) : null,
-        d.comments.length > 0 ? this.section(`COMMENTS · ${d.comments.length}`, t) : null,
-        ...d.comments.map((c) => v_flex().mt(6).p(8).gap(4).rounded(7).border_1().border_color(t.border).text_size(13)
-          .child(div().text_size(11).text_color(t.dim).child(`${c.user?.login ?? ""} · ${ago(c.created_at)}`))
-          .child(TextView.markdown(`comment-${c.id}-${c.updated_at}`, c.body ?? "").w_full()))));
+        events.length > 0 ? this.section(`${pull ? "REVIEWS AND COMMENTS" : "COMMENTS"} · ${events.length}`, t) : null,
+        ...events.map((e) => this.event(e, t)),
+        i ? this.replyBox(it, i, pull, t) : null));
   }
 
   runView(it, t) {
