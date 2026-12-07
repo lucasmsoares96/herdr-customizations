@@ -152,7 +152,9 @@ export default class Spaces extends View {
     }
     if (window().active) {
       for (const k of keys) {
-        const asks = this.git[k] || this.unsure.has(k);
+        // A place once seen as "not a repo" is asked again too: a worktree checked while still being
+        // set up (or while git failed) would otherwise stay outside its repo until the mod reloads.
+        const asks = k in this.git || this.unsure.has(k);
         if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
       }
     }
