@@ -43,7 +43,7 @@ export default class Tabs extends View {
     }
     try { this.zoomed = JSON.parse(localStorage.getItem("zoom.saved") ?? "null"); } catch { this.zoomed = null; }
     if (this.zoomed) this.zoomed.seen = true;
-    try { this.recent = JSON.parse(localStorage.getItem("agents.recent") ?? "[]"); } catch { this.recent = []; }
+    try { this.recent = JSON.parse(localStorage.getItem("terminals.recent") ?? "[]"); } catch { this.recent = []; }
     if (!Array.isArray(this.recent)) this.recent = [];
     if (!checking()) cx.spawn(async (cx) => {
       for (;;) {
@@ -113,10 +113,11 @@ export default class Tabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
-  // Agents that have a pane to show (a sub-agent without one is skipped).
-  reachable() {
-    const shown = new Set(panes().map((p) => p.pane));
-    return agents().filter((a) => a.pane && shown.has(a.pane));
+  // Every terminal pane (any program, any space) in space/tab order; mod panes are skipped.
+  reachable(all = panes()) {
+    const order = new Map();
+    spaces().forEach((sp) => sp.tabs.forEach((t) => order.set(t.id, sp.index * 1000 + t.index)));
+    return all.filter((p) => p.terminal && order.has(p.tab)).sort((x, y) => order.get(x.tab) - order.get(y.tab));
   }
 
   // Cmd+Shift+Enter toggles focus mode: the sidebar folds to its rail, the side panel
@@ -180,13 +181,13 @@ export default class Tabs extends View {
     if (z.panel) run("layout.show", { id: "panel" });
   }
 
-  // The focused agent goes on top of the history.
+  // The focused terminal (any program) goes on top of the history.
   track() {
     if (shared("agent-switcher.open")) return;
-    const now = agents().find((a) => a.focused)?.address;
+    const now = panes().find((p) => p.focused && p.terminal)?.pane;
     if (!now || this.recent[0] === now) return;
     this.recent = [now, ...this.recent.filter((a) => a !== now)].slice(0, KEEP_RECENT);
-    try { localStorage.setItem("agents.recent", JSON.stringify(this.recent)); } catch {}
+    try { localStorage.setItem("terminals.recent", JSON.stringify(this.recent)); } catch {}
   }
 
   // First press opens the switcher on the previous agent (or the oldest, going back);
@@ -200,10 +201,10 @@ export default class Tabs extends View {
       return;
     }
     const live = this.reachable();
-    const known = new Set(live.map((a) => a.address));
+    const known = new Set(live.map((p) => p.pane));
     const visited = this.recent.filter((a) => known.has(a));
-    const rest = live.filter((a) => !visited.includes(a.address)).sort((x, y) => y.seq - x.seq).map((a) => a.address);
-    const current = live.find((a) => a.focused)?.address;
+    const rest = live.filter((p) => !visited.includes(p.pane)).map((p) => p.pane);
+    const current = live.find((p) => p.focused)?.pane;
     const order = [...visited, ...rest];
     const list = current ? [current, ...order.filter((a) => a !== current)] : order;
     if (list.length < 2) return;

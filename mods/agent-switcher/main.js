@@ -1,13 +1,21 @@
 // Ctrl+Tab switcher, as in Firefox: opened by my-tabs with props { list, at } (agent
 // addresses, most recent first). While Ctrl is held, Tab / Shift+Tab only move the
-// highlight; releasing Ctrl shows the highlighted agent. Esc cancels, a click picks.
+// highlight; releasing Ctrl focuses the highlighted terminal. Esc cancels, a click picks.
 // Steps that arrive as key bindings come through shared "agent-switcher.step".
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, theme, agents, run, shared, setShared } from "herdr";
+import { props, closeOverlay, theme, panes, spaces, run, shared, setShared } from "herdr";
 
 const STATUS = { working: "working", blocked: "blocked", done: "done", idle: "idle" };
+
+// "/Users/me/code/app" -> "~/code/app"; long paths keep the last two folders.
+function shortCwd(cwd) {
+  if (!cwd) return "";
+  const p = cwd.replace(/^(\/Users|\/home)\/[^/]+/, "~");
+  const parts = p.split("/").filter(Boolean);
+  return parts.length > 3 ? `…/${parts.slice(-2).join("/")}` : p;
+}
 
 export default class AgentSwitcher extends View {
   init(_props, cx) {
@@ -32,8 +40,8 @@ export default class AgentSwitcher extends View {
     setShared("agent-switcher.open", null);
     closeOverlay(props().overlay);
     if (!pick) return;
-    const a = agents().find((x) => x.address === this.list[this.at]);
-    if (a?.pane) run("pane.focus", { pane: a.pane });
+    const pane = this.list[this.at];
+    if (pane && panes().some((x) => x.pane === pane)) run("pane.focus", { pane });
   }
 
   async close() {
@@ -52,8 +60,11 @@ export default class AgentSwitcher extends View {
       this.seenStep = step.seq;
     }
     const t = theme();
-    const byAddress = Object.fromEntries(agents().map((a) => [a.address, a]));
-    const rows = this.list.map((address) => byAddress[address]).filter(Boolean);
+    // One pass per frame: panes by id, tabs by id (with their space).
+    const byPane = new Map(panes().map((p) => [p.pane, p]));
+    const tabs = new Map();
+    for (const sp of spaces()) for (const tb of sp.tabs) tabs.set(tb.id, { sp, tb });
+    const rows = this.list.map((id) => byPane.get(id)).filter(Boolean);
     return v_flex().id("agent-switcher").track_focus(this.handle).size_full().p(6).gap(2).bg(t.popover).text_size(13)
       .on_modifiers_changed((e, cx) => { if (!e.modifiers.control) this.finish(true); })
       .on_key_down((e, cx) => {
@@ -68,16 +79,21 @@ export default class AgentSwitcher extends View {
       .children(rows.map((a, i) => {
         const on = i === this.at;
         const prog = a.program;
-        const name = a.pane_name || (a.title || "").replace(/^[^\p{L}\p{N}]+/u, "").trim() || prog?.name || a.address;
-        return h_flex().id(`as-${a.address}`).h(40).flex_none().px(10).gap(10).items_center().rounded(8)
+        const { sp, tb } = tabs.get(a.tab) ?? {};
+        const agent = prog?.agent;
+        const what = agent ? prog.name : prog?.name ?? a.app ?? "terminal";
+        const name = a.name || (agent ? (a.title || "").replace(/^[^\p{L}\p{N}]+/u, "").trim() : "") || what;
+        const where = `${sp?.name ?? "?"}${sp?.machine ? ` @${sp.machine}` : ""} · ${tb?.name ?? "?"}`;
+        const sub = [where, name !== what ? what : null, shortCwd(a.cwd)].filter(Boolean).join(" · ");
+        return h_flex().id(`as-${a.pane}`).h(40).flex_none().px(10).gap(10).items_center().rounded(8)
           .bg(on ? t.selected : t.popover).hover((s) => s.bg(on ? t.selected : t.hover))
           .on_click(() => { this.at = i; this.finish(true); })
           .child(prog?.icon ? (prog.tint ? svg(prog.icon).size(16).flex_none().text_color(t.muted) : image(prog.icon).size(16).flex_none()) : div().size(16).flex_none())
           .child(v_flex().flex_1().min_w(0)
             .child(div().truncate().text_color(t.foreground).child(name))
-            .child(div().truncate().text_size(11).text_color(t.dim).child(`${a.space_name} · ${a.tab_name || `tab ${a.tab_index + 1}`}`)))
-          .child(div().size(7).flex_none().rounded(4).bg(t[STATUS[a.status]] ?? t.unknown));
+            .child(div().truncate().text_size(11).text_color(t.dim).child(sub)))
+          .child(div().size(7).flex_none().rounded(4).bg(a.status ? (t[STATUS[a.status]] ?? t.unknown) : t.popover));
       }))
-      .when(!rows.length, (el) => el.child(div().p(10).text_color(t.dim).child("No agents")));
+      .when(!rows.length, (el) => el.child(div().p(10).text_color(t.dim).child("No terminals")));
   }
 }
