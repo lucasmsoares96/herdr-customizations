@@ -1074,6 +1074,14 @@ export default class Repository extends View {
     const sharedTimers = shared("repository.timers"); // repo-view drives them too
     if (sharedTimers) this.timers = sharedTimers;
     if (!checking() && key() !== this.context) this.refresh(cx);
+    // repo-view changed something (a cancelled run): read the actions again.
+    const reload = shared("repository.reload");
+    if (!checking() && reload && reload !== this.reloaded) {
+      const first = this.reloaded === undefined;
+      this.reloaded = reload;
+      const r = this.repo;
+      if (!first && r) cx.spawn(async (cx) => { await this.loadActions(r, () => this.repo?.api === r.api, cx).catch(() => {}); cx.notify(); });
+    }
     const listKey = [this.kind, this.state, this.label, this.workflow, this.runFilter, this.query, this.repo?.api].join("|");
     if (listKey !== this.listKey) { this.listKey = listKey; this.cursor = -1; this.limit = LIST_STEP; }
     const t = theme(), r = this.repo;

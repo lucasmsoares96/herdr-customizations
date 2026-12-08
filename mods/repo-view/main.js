@@ -252,6 +252,31 @@ export default class RepoView extends View {
     });
   }
 
+  // Cancel a queued or running run. Forgejo's list knows runs by number: its id is looked up.
+  cancelRun(it, cx) {
+    if (this.busy) return;
+    const repo = it.repo, r = it.run;
+    this.busy = "cancel"; this.confirm = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        let id = r.id;
+        if (repo.forge !== "github") {
+          const got = await this.call(repo, "GET", `/actions/runs?run_number=${r.number}&limit=1`);
+          id = got?.workflow_runs?.find((x) => (x.index_in_repo ?? x.run_number) === r.number)?.id ?? got?.workflow_runs?.[0]?.id;
+          if (!id) throw new Error(`Run #${r.number} not found`);
+        }
+        await this.call(repo, "POST", `/actions/runs/${id}/cancel`);
+        notify({ title: "Run cancelled", body: `#${r.number} ${r.title ?? r.workflow ?? ""}`, level: "success", timeout: 4000 });
+        setShared("repository.reload", Date.now());
+      } catch (e) {
+        notify({ title: "Couldn't cancel the run", body: String(e.message ?? e), level: "error", timeout: 8000 });
+      }
+      this.busy = null;
+      cx.notify();
+    });
+  }
+
   // ---- time tracking (Forgejo): timers are shared with the panel ----
 
   elapsed(x) { return (x.acc ?? 0) + (x.started ? (Date.now() - x.started) / 1000 : 0); }
@@ -510,6 +535,13 @@ export default class RepoView extends View {
     const exec_ = tm.exec ?? tm.s;
     return v_flex().size_full().min_h(0)
       .child(this.bar(t, `${r.title ?? r.workflow} · #${r.number}`,
+        state === "running" || state === "waiting"
+          ? this.busy === "cancel" ? this.off("run-cancel", "Cancelling…", t)
+          : this.confirm ? h_flex().gap(6).items_center()
+            .child(this.button("run-cancel-yes", "Cancel run", t, (_e, cx) => this.cancelRun(it, cx), true))
+            .child(this.button("run-cancel-no", "Keep", t, (_e, cx) => { this.confirm = false; cx.notify(); }))
+          : this.button("run-cancel", "Cancel…", t, (_e, cx) => { this.confirm = true; cx.notify(); })
+          : null,
         this.button("browser", "Open in browser", t, () => this.browse(r.url))))
       .child(this.body(t, "repo-view-run",
         h_flex().gap(8).items_center().text_size(16).font_semibold()
