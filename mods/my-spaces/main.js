@@ -44,6 +44,10 @@ const FALLBACK = 60000;
 // run out of the app's open files (256 when started from the Dock on macOS) or
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
+// A look at git with no progress for this long is taken as stuck (see refreshGit).
+const STUCK = 45000;
+const GIT_TIMEOUT = 15000;
+const LOG_MAX = 200;
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
@@ -224,23 +228,43 @@ export default class Spaces extends View {
   // One look at a time, each place once however often it was asked for meanwhile.
   refreshGit(keys, cx) {
     for (const k of keys) this.pending.add(k);
-    if (this.refreshing) return;
-    this.refreshing = true;
+    // A look that never finished (a stuck git, a task dropped by a reload) must not block every
+    // later one: after STUCK without progress it is abandoned and a new one starts.
+    if (this.refreshing && Date.now() - this.refreshing < STUCK) return;
+    if (this.refreshing) this.log("refresh stuck, restarting", { pending: this.pending.size });
+    const run = Date.now();
+    this.refreshing = run;
+    this.run = run;
     cx.spawn(async (cx) => {
-      while (this.pending.size) {
-        const keys = [...this.pending];
-        this.pending.clear();
-        let next = 0;
-        await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
-          while (next < keys.length) await this.check(keys[next++], cx);
-        }));
-        const repos = [...this.treesDue];
-        this.treesDue.clear();
-        for (const repo of repos) await this.listTrees(repo);
+      try {
+        while (this.pending.size && this.run === run) {
+          const keys = [...this.pending];
+          this.pending.clear();
+          let next = 0;
+          await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
+            while (next < keys.length) await this.check(keys[next++], cx);
+          }));
+          const repos = [...this.treesDue];
+          this.treesDue.clear();
+          for (const repo of repos) await this.listTrees(repo);
+          if (this.run === run) this.refreshing = Date.now();
+        }
+      } catch (e) {
+        this.log("refresh failed", { error: String(e?.message ?? e) });
+      } finally {
+        if (this.run === run) this.refreshing = 0;
       }
-      this.refreshing = false;
       cx.notify();
     });
+  }
+
+  // Last LOG_MAX events, readable in data/my-spaces/store.json ("log").
+  log(event, data = {}) {
+    try {
+      const log = JSON.parse(localStorage.getItem("log") ?? "[]");
+      log.push({ at: new Date().toISOString(), event, ...data });
+      localStorage.setItem("log", JSON.stringify(log.slice(-LOG_MAX)));
+    } catch {}
   }
 
   // One place's git: branch, ahead/behind, its repo.
@@ -252,8 +276,8 @@ export default class Spaces extends View {
       // Ref-only reads avoid scanning the worktree or waking its index watch.
       // Two reads: a folder name may itself contain a newline.
       const [r, common] = await both(
-        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on, timeout: GIT_TIMEOUT }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on, timeout: GIT_TIMEOUT }),
       );
       if (r.code !== 0 || common.code !== 0) {
         // Only git's own "no", or a folder that is gone (a removed worktree), is remembered
@@ -261,6 +285,7 @@ export default class Spaces extends View {
         if (!/not a git repository|no such file or directory|cannot change to/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
           this.unsure.add(key);
           this.git[key] ??= null;
+          this.log("check unsure", { key, err: (r.code !== 0 ? r.stderr : common.stderr).slice(0, 200) });
         } else {
           this.git[key] = null;
           const err = r.code !== 0 ? r.stderr : common.stderr;
@@ -271,8 +296,8 @@ export default class Spaces extends View {
       // The repo's own .git folder names it; a worktree's top differs from it.
       const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
       const [branch, counts] = await both(
-        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
-        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on, timeout: GIT_TIMEOUT }),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on, timeout: GIT_TIMEOUT }),
       );
       const name = repo.endsWith("/.git") ? base(repo.slice(0, -5)) : base(repo).replace(/\.git$/, "");
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
@@ -282,10 +307,11 @@ export default class Spaces extends View {
       if (info.linked) this.wasTree.add(key);
       this.treesDue.add(info.repo);
       if (!on) this.watch(repo, cx);
-    } catch {
+    } catch (e) {
+      this.log("check failed", { key, error: String(e?.message ?? e).slice(0, 200) });
       // A folder that is gone (a removed worktree) can fail before git runs: no repo.
       let gone = false;
-      try { gone = (await exec("test", ["-d", cwd], { on })).code !== 0; } catch {}
+      try { gone = (await exec("test", ["-d", cwd], { on, timeout: GIT_TIMEOUT })).code !== 0; } catch {}
       if (gone) { this.git[key] = null; this.markMissing(key); return; }
       // Couldn't ask (the machine is away): keep what it showed, look again later.
       this.git[key] ??= null;
@@ -299,7 +325,7 @@ export default class Spaces extends View {
     const [on, repo] = JSON.parse(repoKey);
     if (!repo.endsWith("/.git")) return;
     try {
-      const r = await exec("git", ["worktree", "list", "--porcelain"], { cwd: repo.slice(0, -5), on });
+      const r = await exec("git", ["worktree", "list", "--porcelain"], { cwd: repo.slice(0, -5), on, timeout: GIT_TIMEOUT });
       if (r.code !== 0) return;
       const out = [];
       for (const block of r.stdout.split(/\n\n+/)) {
@@ -337,7 +363,7 @@ export default class Spaces extends View {
           const folders = [...new Set([path, ...ps.filter((p) => tabs.has(p.tab) && p.cwd).map((p) => p.cwd)])];
           let allGone = true;
           for (const f of folders) {
-            try { if ((await exec("test", ["-d", f], { on })).code === 0) { allGone = false; break; } }
+            try { if ((await exec("test", ["-d", f], { on, timeout: GIT_TIMEOUT })).code === 0) { allGone = false; break; } }
             catch { allGone = false; break; } // couldn't ask: leave it
           }
           if (!allGone) {
@@ -348,7 +374,7 @@ export default class Spaces extends View {
           let inRepo = this.wasTree.has(k);
           if (!inRepo) {
             try {
-              const r = await exec("sh", ["-c", 'd=$1; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; git -C "$d" rev-parse --show-toplevel', "sh", path], { on });
+              const r = await exec("sh", ["-c", 'd=$1; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; git -C "$d" rev-parse --show-toplevel', "sh", path], { on, timeout: GIT_TIMEOUT });
               inRepo = r.code === 0;
             } catch {}
           }
@@ -362,7 +388,7 @@ export default class Spaces extends View {
   }
 
   async stillGone(path, on) {
-    try { return (await exec("test", ["-d", path], { on })).code !== 0; } catch { return true; }
+    try { return (await exec("test", ["-d", path], { on, timeout: GIT_TIMEOUT })).code !== 0; } catch { return true; }
   }
 
   watch(repo, cx) {
