@@ -220,6 +220,7 @@ export default class Repository extends View {
     this.timers = shared("repository.timers") ?? stored("timers", {});
     if (!checking() && !shared("repository.timers")) setShared("repository.timers", this.timers);
     this.sending = new Set();
+    this.cancelling = new Set(); this.cancelAsk = null; // runs being cancelled; the run whose cancel is being asked
     // Search across the shown tab: open with the magnifier, Esc closes it.
     this.query = "";
     this.searching = false;
@@ -368,7 +369,7 @@ export default class Repository extends View {
     return token;
   }
 
-  async get(path) {
+  async get(path, method = "GET") {
     const r = this.repo;
     if (!r) throw new Error("No repository");
     const f = forgeOf(r);
@@ -380,7 +381,8 @@ export default class Repository extends View {
     let res;
     for (let attempt = 1; ; attempt++) {
       try {
-        res = await fetch(`${r.api}${path}`, { headers: f.headers(r.token) });
+        res = await fetch(`${r.api}${path}`, { method, headers: f.headers(r.token) });
+        if (method !== "GET") break; // a write is never retried
         // A renewed login (gh auth / fj auth) leaves the remembered token stale: read it again once.
         if (res.status === 401 && attempt === 1) {
           const k = `${r.forge ?? "forgejo"}|${r.host}`, old = r.token;
@@ -405,7 +407,34 @@ export default class Repository extends View {
       // 403 is also GitHub's rate limit: the token stays.
       throw new Error(`${f.name} answered ${res.status}${why ? `: ${why}` : ""}`);
     }
+    if (method !== "GET") return null;
     return res.json();
+  }
+
+  // Cancel a queued or running run. Forgejo's list knows runs by number: its id is looked up.
+  cancelRun(run, cx) {
+    const r = this.repo;
+    if (!r || this.cancelling.has(run.id)) return;
+    this.cancelAsk = null;
+    this.cancelling.add(run.id);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        let id = run.id;
+        if (r.forge !== "github") {
+          const got = await this.get(`/actions/runs?run_number=${run.number}&limit=1`);
+          id = got?.workflow_runs?.find((x) => x.index_in_repo === run.number)?.id;
+          if (!id) throw new Error(`Run #${run.number} not found`);
+        }
+        await this.get(`/actions/runs/${id}/cancel`, "POST");
+        notify({ title: "Run cancelled", body: `#${run.number} ${run.title ?? run.workflow ?? ""}`, level: "success", timeout: 4000 });
+        await this.loadActions(r, () => this.repo?.api === r.api, cx).catch(() => {});
+      } catch (e) {
+        notify({ title: "Couldn't cancel the run", body: String(e.message ?? e), level: "error", timeout: 8000 });
+      }
+      this.cancelling.delete(run.id);
+      cx.notify();
+    });
   }
 
   listPath(kind, page) {
@@ -739,6 +768,24 @@ export default class Repository extends View {
     });
   }
 
+  // ■ on a queued or running run; a click asks first, right there in the row.
+  cancelControls(run, t) {
+    if (this.cancelling.has(run.id)) return div().flex_none().text_size(10.5).text_color(t.dim).child("cancelling…");
+    if (this.cancelAsk !== run.id) return this.iconButton(`run-cancel-${run.id}`, "stop", "Cancel this run", t.dim, t, (cx) => { this.cancelAsk = run.id; cx.notify(); });
+    return h_flex().flex_none().gap(2).items_center()
+      .child(div().flex_none().text_size(10.5).text_color(t.ansi1).child("Cancel?"))
+      .child(this.textButton(`run-cancel-yes-${run.id}`, "✓", "Yes, cancel it", t.ansi1, t, (cx) => this.cancelRun(run, cx)))
+      .child(this.textButton(`run-cancel-no-${run.id}`, "✕", "Keep it running", t.dim, t, (cx) => { this.cancelAsk = null; cx.notify(); }));
+  }
+
+  textButton(id, text, tip, color, t, action) {
+    return div().id(id).size(22).flex().flex_none().items_center().justify_center().rounded(5).cursor_pointer().text_color(color)
+      .hover((s) => s.bg(t.raised)).tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(text);
+  }
+
   iconButton(id, icon, tip, color, t, action) {
     return div().id(id).size(22).flex().flex_none().items_center().justify_center().rounded(5).cursor_pointer().text_color(color)
       .hover((s) => s.bg(t.raised)).tooltip(tip)
@@ -896,6 +943,7 @@ export default class Repository extends View {
               .child(this.stateMark(state, t))
               .child(div().flex_1().min_w(0).truncate().child(run.title ?? run.workflow))
               .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`#${run.number}`))
+              .when(state === "running" || state === "waiting", (el) => el.child(this.cancelControls(run, t)))
               .child(div().id(`run-web-${run.id}`).flex_none().px(4).rounded(4).text_size(11).text_color(t.dim)
                 .hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip("Open in browser")
                 .on_click((_e, cx) => { cx.stop_propagation(); this.browse(run.url); }).child("↗")))
