@@ -416,7 +416,10 @@ export default class Spaces extends View {
   menu(w) {
     // A popup is as tall as its items; height is only the most.
     // git-menu: Herdr's space items plus rename/move/delete for its worktree and branch.
-    openOverlay({ mod: "git-menu", kind: "popup", width: 240, height: 360, props: { space: w.id } });
+    // What the sidebar already knows is handed over, so the menu need not ask git again.
+    const g = this.git[where(w, panes())];
+    const hint = g ? { top: g.top, common: JSON.parse(g.repo)[1] } : null;
+    openOverlay({ mod: "git-menu", kind: "popup", width: 240, height: 360, props: { space: w.id, hint } });
   }
 
   orderingDue(now) {

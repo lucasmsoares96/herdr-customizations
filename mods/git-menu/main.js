@@ -23,9 +23,15 @@ async function git(cwd, args, on, timeout) {
 }
 
 // The repo a folder is in and all of its checkouts: { main, top, linked, trees: [{ path, branch, main }] }.
-async function repoOf(folder, on) {
-  const top = await git(folder, ["rev-parse", "--show-toplevel"], on);
-  const common = await git(folder, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on);
+async function repoOf(folder, on, hint) {
+  // The sidebar already knows the checkout's top and git dir: no need to ask git again.
+  let top = hint?.top ? { ok: true, out: hint.top } : null, common = hint?.common ? { ok: true, out: hint.common } : null;
+  if (!top || !common) {
+    [top, common] = await Promise.all([
+      git(folder, ["rev-parse", "--show-toplevel"], on),
+      git(folder, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on),
+    ]);
+  }
   if (!top.ok || !common.ok || !common.out.endsWith("/.git")) return null;
   const main = common.out.slice(0, -5);
   const list = await git(main, ["worktree", "list", "--porcelain"], on);
@@ -54,6 +60,11 @@ function spacesIn(path, on, trees) {
 const managed = (path) => /\/\.loopy\/|\/\.claude\/worktrees\//.test(path ?? "")
   ? `${path.includes("/.loopy/") ? "loopy" : "Claude Code"} made this worktree and may still expect it.` : null;
 
+// What repoOf found per folder, kept while the app runs: the menu shows it at once and
+// looks again meanwhile (a repo's checkouts change rarely).
+const known = new Map();
+const keyOf = (folder, on) => JSON.stringify([on ?? null, folder]);
+
 const ICON = { rename: "square-pen", move: "folder", delete: "x", copy: "files", space: "square-pen", new: "plus", open: "git-branch", close: "x" };
 const DIALOG = { width: 460, height: 250 };
 
@@ -75,20 +86,27 @@ export default class GitMenu extends View {
       this.input.on("submit", (_e, cx) => this.go(cx));
       this.input.on("change", (_e, cx) => { this.error = ""; cx.notify(); });
     }
+    const folder = p.folder ?? (this.space ? place(this.space) : null);
+    const cacheKey = folder ? keyOf(folder, this.on) : null;
+    const factsOf = (repo) => {
+      // What the menu is about: the branch asked for, else the checkout of the folder.
+      let branch = p.branch ?? null, tree = null;
+      if (branch) tree = repo.trees.find((c) => c.branch === branch) ?? null;
+      else {
+        tree = repo.trees.filter((c) => inside(repo.top, c.path)).sort((a, b) => b.path.length - a.path.length)[0] ?? null;
+        branch = tree?.branch ?? null;
+      }
+      const protectedBranch = repo.trees[0]?.branch ?? null;
+      return { repo, branch, tree, protectedBranch, open: tree ? spacesIn(tree.path, this.on, repo.trees) : [] };
+    };
+    if (cacheKey && known.has(cacheKey) && !this.action) this.facts = factsOf(known.get(cacheKey));
     cx.spawn(async (cx) => {
       try {
-        const folder = p.folder ?? (this.space ? place(this.space) : null);
-        const repo = folder ? await repoOf(folder, this.on) : null;
-        if (!repo) { this.facts = null; cx.notify(); return; }
-        // What the menu is about: the branch asked for, else the checkout of the folder.
-        let branch = p.branch ?? null, tree = null;
-        if (branch) tree = repo.trees.find((c) => c.branch === branch) ?? null;
-        else {
-          tree = repo.trees.filter((c) => inside(repo.top, c.path)).sort((a, b) => b.path.length - a.path.length)[0] ?? null;
-          branch = tree?.branch ?? null;
-        }
-        const protectedBranch = repo.trees[0]?.branch ?? null;
-        this.facts = { repo, branch, tree, protectedBranch, open: tree ? spacesIn(tree.path, this.on, repo.trees) : [] };
+        const repo = folder ? await repoOf(folder, this.on, p.hint) : null;
+        if (!repo) { this.facts = null; if (cacheKey) known.delete(cacheKey); cx.notify(); return; }
+        known.set(cacheKey, repo);
+        this.facts = factsOf(repo);
+        const { tree } = this.facts;
         if (this.action === "delete-worktree" && tree) {
           const status = await git(tree.path, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on);
           this.dirty = status.ok && status.out !== "";
