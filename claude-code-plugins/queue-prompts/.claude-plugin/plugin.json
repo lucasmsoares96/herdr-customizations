@@ -1,0 +1,6 @@
+{
+  "name": "queue-prompts",
+  "version": "0.1.0",
+  "description": "Queues a message typed while Claude is working instead of interrupting the turn; delivers it once the turn finishes.",
+  "license": "MIT"
+}

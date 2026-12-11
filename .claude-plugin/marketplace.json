@@ -1,0 +1,10 @@
+{
+  "name": "herdr-customizations",
+  "owner": { "name": "lucasmsoares96" },
+  "plugins": [
+    {
+      "name": "queue-prompts",
+      "source": "./claude-code-plugins/queue-prompts"
+    }
+  ]
+}

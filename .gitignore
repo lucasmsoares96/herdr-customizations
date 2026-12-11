@@ -5,6 +5,15 @@
 !/README.md
 !/keys.json
 
+!/.claude-plugin/
+/.claude-plugin/*
+!/.claude-plugin/marketplace.json
+
+!/claude-code-plugins/
+/claude-code-plugins/*
+!/claude-code-plugins/queue-prompts/
+/claude-code-plugins/queue-prompts/.claude-plugin/types/
+
 !/layouts/
 /layouts/*
 !/layouts/my-main.json

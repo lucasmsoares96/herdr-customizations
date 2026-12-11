@@ -19,6 +19,7 @@ Herdr home folder (`~/.config/herdr-app`). Only the files listed in
 | `mods/git-menu/` | Right-click menu and dialogs: rename branch, move worktree folder, delete worktree and/or branch. Never touches the main checkout or the remote. |
 | `mods/agent-switcher/` | Firefox-style Ctrl+Tab switcher across every terminal of every space (MRU by focus). |
 | `keys.json` | Key bindings; `layout:my-main` binds Ctrl+Tab / Ctrl+Shift+Tab to the switcher and Cmd+Shift+Enter to focus mode. |
+| `claude-code-plugins/queue-prompts/` | Claude Code plugin (not a Herdr mod): a message typed while a turn is running waits and is delivered once it ends, instead of interrupting it. |
 
 ## Install on another machine
 
@@ -29,6 +30,17 @@ Herdr home folder (`~/.config/herdr-app`). Only the files listed in
 
 Copy `mod.json` together with each mod folder: a mod folder without it is docked
 into the shown layout by Herdr on first sight.
+
+## Claude Code plugin
+
+`queue-prompts` is a Claude Code plugin, installed separately from the Herdr
+mods above, at the prompt of a terminal session:
+
+```
+/plugin install queue-prompts --marketplace lucasmsoares96/herdr-customizations
+```
+
+(`y` to add the marketplace, then pick the user scope.)
 
 ## Tokens
 
